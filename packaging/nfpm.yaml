@@ -14,11 +14,15 @@ overrides:
   deb:
     depends:
       - "wireguard-tools"
+      - "nftables"
+      - "iproute2"
     recommends:
       - "acl"
   rpm:
     depends:
       - "wireguard-tools"
+      - "nftables"
+      - "iproute"
     recommends:
       - "acl"
 

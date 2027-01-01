@@ -21,7 +21,7 @@ if [ -z "${VERSION}" ]; then
   echo "FAIL: Could not parse version from Cargo.toml" >&2
   exit 1
 fi
-PKG_RELEASE="${PKG_RELEASE:-2}"
+PKG_RELEASE="${PKG_RELEASE:-1}"
 PKG_VER="${VERSION}"
 if [ "${PKG_RELEASE}" != "1" ]; then
   PKG_VER="${VERSION}-${PKG_RELEASE}"
