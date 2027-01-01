@@ -1,0 +1,40 @@
+[Unit]
+Description=Walkabout VPN WireGuard Gateway Companion Daemon
+Documentation=https://github.com/gtfostudios/walkabout-vpn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=walkabout-vpn
+Group=walkabout-vpn
+ExecStart=/usr/bin/walkabout-vpn serve --config /etc/walkabout-vpn/config.toml
+Restart=on-failure
+RestartSec=3
+
+# Least-privilege WireGuard netlink capability only
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# Filesystem and kernel isolation
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+# Managed runtime, state, and configuration directories
+RuntimeDirectory=walkabout-vpn
+RuntimeDirectoryMode=0750
+StateDirectory=walkabout-vpn
+StateDirectoryMode=0750
+ConfigurationDirectory=walkabout-vpn
+ConfigurationDirectoryMode=0750
+ReadWritePaths=/etc/wireguard /var/lib/walkabout-vpn /run/walkabout-vpn /etc/walkabout-vpn
+
+[Install]
+WantedBy=multi-user.target
