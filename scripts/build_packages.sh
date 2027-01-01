@@ -21,6 +21,11 @@ if [ -z "${VERSION}" ]; then
   echo "FAIL: Could not parse version from Cargo.toml" >&2
   exit 1
 fi
+PKG_RELEASE="${PKG_RELEASE:-2}"
+PKG_VER="${VERSION}"
+if [ "${PKG_RELEASE}" != "1" ]; then
+  PKG_VER="${VERSION}-${PKG_RELEASE}"
+fi
 
 OUT_DIR="${REPO_ROOT}/dist"
 mkdir -p "${OUT_DIR}"
@@ -104,13 +109,14 @@ if [ "${#BUILT_LINUX_PAIRS[@]}" -gt 0 ]; then
     triple="${pair##*:}"
     export ARCH="${arch}"
     export VERSION
+    export PKG_RELEASE
     export BIN_PATH="./target/${triple}/release/walkabout-vpn"
 
     TMP_NFPM="$(mktemp)"
-    envsubst '${ARCH} ${VERSION} ${BIN_PATH}' < packaging/nfpm.yaml > "${TMP_NFPM}"
+    envsubst '${ARCH} ${VERSION} ${PKG_RELEASE} ${BIN_PATH}' < packaging/nfpm.yaml > "${TMP_NFPM}"
 
-    DEB_NAME="walkabout-vpn_${VERSION}_${arch}.deb"
-    RPM_NAME="walkabout-vpn_${VERSION}_${arch}.rpm"
+    DEB_NAME="walkabout-vpn_${PKG_VER}_${arch}.deb"
+    RPM_NAME="walkabout-vpn_${PKG_VER}_${arch}.rpm"
     nfpm package -f "${TMP_NFPM}" -p deb -t "${OUT_DIR}/${DEB_NAME}"
     nfpm package -f "${TMP_NFPM}" -p rpm -t "${OUT_DIR}/${RPM_NAME}"
     rm -f "${TMP_NFPM}"
@@ -155,7 +161,7 @@ echo "=== 4. Package Verification ==="
 if command -v dpkg-deb >/dev/null 2>&1; then
   for pair in "${BUILT_LINUX_PAIRS[@]}"; do
     arch="${pair%%:*}"
-    DEB_PATH="${OUT_DIR}/walkabout-vpn_${VERSION}_${arch}.deb"
+    DEB_PATH="${OUT_DIR}/walkabout-vpn_${PKG_VER}_${arch}.deb"
     echo "--- dpkg-deb -I ${DEB_PATH} ---"
     dpkg-deb -I "${DEB_PATH}"
     echo "--- dpkg-deb -c ${DEB_PATH} ---"

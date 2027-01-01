@@ -8,6 +8,8 @@ Wants=network-online.target
 Type=simple
 User=walkabout-vpn
 Group=walkabout-vpn
+# Ensure root-initialized config and TLS files remain readable by the unprivileged daemon (preserving 0600 mode)
+ExecStartPre=+/bin/sh -c 'for f in /etc/walkabout-vpn/config.toml /etc/walkabout-vpn/tls-key.pem /etc/walkabout-vpn/tls-cert.pem; do [ -f "$f" ] && chown walkabout-vpn:walkabout-vpn "$f"; done; true'
 ExecStart=/usr/bin/walkabout-vpn serve --config /etc/walkabout-vpn/config.toml
 Restart=on-failure
 RestartSec=3

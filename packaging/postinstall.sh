@@ -22,6 +22,13 @@ fi
 install -d -m 0750 -o root -g "${VPN_GROUP}" "${CONF_DIR}"
 install -d -m 0750 -o "${VPN_USER}" -g "${VPN_USER}" "${STATE_DIR}"
 
+# Ensure existing root-written config and TLS files are readable by the service user (preserving 0600 mode)
+for conf_file in "${CONF_DIR}/config.toml" "${CONF_DIR}/tls-key.pem" "${CONF_DIR}/tls-cert.pem"; do
+  if [ -f "${conf_file}" ]; then
+    chown "${VPN_USER}:${VPN_GROUP}" "${conf_file}" || true
+  fi
+done
+
 # 3. Grant local Walkabout PHP-FPM user access to /run/walkabout-vpn/control.sock without root
 if id -u walkabout >/dev/null 2>&1; then
   if ! id -nG walkabout 2>/dev/null | tr ' ' '\n' | grep -qx "${VPN_GROUP}"; then
@@ -46,11 +53,19 @@ if [ -d "${WG_DIR}" ]; then
   fi
 fi
 
-# 5. Reload systemd units; only restart if already configured and active (never start unconfigured)
+# 5. Reload systemd units; restart if already configured and active or recovering from a failed/restarting state
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
-  if [ -f "${CONF_DIR}/config.toml" ] && systemctl is-active --quiet walkabout-vpn.service 2>/dev/null; then
-    systemctl try-restart walkabout-vpn.service || true
+  if [ -f "${CONF_DIR}/config.toml" ]; then
+    if systemctl is-active --quiet walkabout-vpn.service 2>/dev/null; then
+      systemctl try-restart walkabout-vpn.service || true
+    elif systemctl is-enabled --quiet walkabout-vpn.service 2>/dev/null; then
+      svc_state="$(systemctl show -p ActiveState --value walkabout-vpn.service 2>/dev/null || true)"
+      if [ "${svc_state}" = "failed" ] || [ "${svc_state}" = "activating" ]; then
+        systemctl reset-failed walkabout-vpn.service 2>/dev/null || true
+        systemctl restart walkabout-vpn.service || true
+      fi
+    fi
   fi
 fi
 
