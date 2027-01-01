@@ -6,16 +6,28 @@ use crate::auth::{extract_bearer_token, is_ip_allowed, verify_bearer_token};
 use crate::config::Config;
 use crate::config_file::{PeerUpsert, WgConfigDocument, WgConfigMetadata};
 use crate::paused::{PausedPeer, PausedPeerPublic, PausedPeerStore};
+use crate::routing::{
+    CompiledPbr, DnsGraceCache, DnsResolver, NFT_TABLE_NAME, PbrBackend, RealDnsResolver,
+    RealPbrBackend, RoutingRule, RoutingRuleStore, RoutingStatusSummary, compile_pbr_script,
+    detect_nft_binary,
+};
+use crate::upstream::{
+    DEFAULT_UPSTREAM_MTU, RealUpstreamBackend, UpstreamBackend, UpstreamConfig,
+    UpstreamPublicStatus, UpstreamRuntimeStatus, UpstreamStore, default_interface_for_table,
+    detect_ip_binary, fwmark_for_table,
+};
 use crate::validate::{
-    validate_allowed_ips, validate_cidr_list, validate_comment, validate_keepalive, validate_wg_key,
+    validate_address_cidr, validate_allowed_ips, validate_cidr_list, validate_comment,
+    validate_dns_servers, validate_endpoint, validate_keepalive, validate_mtu, validate_table_id,
+    validate_upstream_interface, validate_upstream_slug, validate_wg_key,
 };
 use crate::wireguard::{WgBackend, WgPeerDump, WgPeerSet, read_ip_forward, unix_now};
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -67,14 +79,31 @@ impl ApiResponse {
     }
 }
 
+#[derive(Debug, Default)]
+struct RoutingRuntimeState {
+    grace_cache: DnsGraceCache,
+    last_refresh_at: Option<u64>,
+    resolved_v4_count: usize,
+    resolved_v6_count: usize,
+    last_applied_script: Option<String>,
+}
+
 pub struct ApiState {
     pub config: Config,
     pub backend: Arc<dyn WgBackend>,
     pub paused_peers_path: PathBuf,
+    pub upstreams_path: PathBuf,
+    pub routing_rules_path: PathBuf,
+    pub upstream_backend: Arc<dyn UpstreamBackend>,
+    pub pbr_backend: Arc<dyn PbrBackend>,
+    pub dns_resolver: Arc<dyn DnsResolver>,
     pub allowed_cidrs: Vec<IpNet>,
     pub started_at: Instant,
     /// Serializes WireGuard live + `wg0.conf` + `paused-peers.json` mutations to avoid races.
     mutation_lock: Mutex<()>,
+    /// Serializes upstream tunnel + PBR routing + background DNS refresh mutations.
+    upstream_lock: Mutex<()>,
+    routing_runtime: Mutex<RoutingRuntimeState>,
 }
 
 impl ApiState {
@@ -83,16 +112,70 @@ impl ApiState {
         backend: Arc<dyn WgBackend>,
         paused_peers_path: PathBuf,
     ) -> Result<Self, String> {
+        let state_dir = paused_peers_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let upstream_backend: Arc<dyn UpstreamBackend> = Arc::new(RealUpstreamBackend::new(
+            config.resolve_wg_bin(),
+            detect_ip_binary(),
+            state_dir.clone(),
+        ));
+        let pbr_backend: Arc<dyn PbrBackend> = Arc::new(RealPbrBackend::new(detect_nft_binary()));
+        let dns_resolver: Arc<dyn DnsResolver> = Arc::new(RealDnsResolver);
+        Self::with_backends(
+            config,
+            backend,
+            paused_peers_path,
+            state_dir,
+            upstream_backend,
+            pbr_backend,
+            dns_resolver,
+        )
+    }
+
+    pub fn with_backends(
+        config: Config,
+        backend: Arc<dyn WgBackend>,
+        paused_peers_path: PathBuf,
+        state_dir: PathBuf,
+        upstream_backend: Arc<dyn UpstreamBackend>,
+        pbr_backend: Arc<dyn PbrBackend>,
+        dns_resolver: Arc<dyn DnsResolver>,
+    ) -> Result<Self, String> {
         let allowed_cidrs =
             validate_cidr_list(&config.remote.allowed_cidrs).map_err(|e| e.to_string())?;
+        let upstreams_path = state_dir.join("upstreams.json");
+        let routing_rules_path = state_dir.join("routing-rules.json");
         Ok(Self {
             config,
             backend,
             paused_peers_path,
+            upstreams_path,
+            routing_rules_path,
+            upstream_backend,
+            pbr_backend,
+            dns_resolver,
             allowed_cidrs,
             started_at: Instant::now(),
             mutation_lock: Mutex::new(()),
+            upstream_lock: Mutex::new(()),
+            routing_runtime: Mutex::new(RoutingRuntimeState::default()),
         })
+    }
+
+    /// Background DNS refresh pass: re-resolves configured routing domains and reapplies
+    /// `table inet walkabout_vpn_pbr` only if the compiled nftables script changed.
+    pub fn refresh_pbr_if_changed(&self) -> Result<bool, String> {
+        let _guard = self.upstream_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let upstreams = UpstreamStore::load(&self.upstreams_path)?;
+        let rules = RoutingRuleStore::load(&self.routing_rules_path)?;
+        if upstreams.upstreams.is_empty() && rules.rules.is_empty() {
+            return Ok(false);
+        }
+        let (_, changed) = apply_pbr_locked(self, &upstreams.upstreams, &rules.rules, false)?;
+        Ok(changed)
     }
 }
 
@@ -133,6 +216,48 @@ struct SyncPeersRequest {
     peers: Vec<UpsertPeerRequest>,
     #[serde(default)]
     prune: bool,
+}
+
+fn deserialize_null_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct UpsertUpstreamRequest {
+    slug: String,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    table_id: Option<u32>,
+    private_key: String,
+    address_cidr: String,
+    peer_public_key: String,
+    #[serde(default)]
+    preshared_key: Option<String>,
+    endpoint: String,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    dns_servers: Vec<String>,
+    #[serde(default)]
+    mtu: Option<u32>,
+    #[serde(default)]
+    persistent_keepalive: Option<u64>,
+    #[serde(default)]
+    kill_switch: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveUpstreamRequest {
+    slug: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncRoutingRequest {
+    rules: Vec<RoutingRule>,
 }
 
 /// Dispatch an API request after enforcing transport-level auth and CIDR policy.
@@ -182,6 +307,10 @@ pub fn handle_request(state: &ApiState, req: ApiRequest, ctx: RequestContext) ->
         ("POST", "/v1/peers/pause") => handle_pause_peer(state, &req.body),
         ("POST", "/v1/peers/resume") => handle_resume_peer(state, &req.body),
         ("POST", "/v1/peers/sync") => handle_sync_peers(state, &req.body),
+        ("GET", "/v1/upstreams") => handle_list_upstreams(state),
+        ("POST", "/v1/upstreams") => handle_upsert_upstream(state, &req.body),
+        ("POST", "/v1/upstreams/remove") => handle_remove_upstream(state, &req.body),
+        ("POST", "/v1/routing/sync") => handle_sync_routing(state, &req.body),
         _ => ApiResponse::error(404, "not_found", format!("unknown route {} {}", req.method, path)),
     }
 }
@@ -832,4 +961,408 @@ fn enrich_peers(peers: &[WgPeerDump], comments: &HashMap<String, String>) -> Vec
             comment: comments.get(&p.public_key).cloned(),
         })
         .collect()
+}
+
+fn collect_upstream_statuses(
+    state: &ApiState,
+    upstreams: &[UpstreamConfig],
+) -> HashMap<String, UpstreamRuntimeStatus> {
+    upstreams
+        .iter()
+        .map(|u| (u.slug.clone(), state.upstream_backend.status(u)))
+        .collect()
+}
+
+/// Compile and (conditionally or unconditionally) apply `table inet walkabout_vpn_pbr`.
+/// Caller must hold `state.upstream_lock`.
+fn apply_pbr_locked(
+    state: &ApiState,
+    upstreams: &[UpstreamConfig],
+    rules: &[RoutingRule],
+    force_apply: bool,
+) -> Result<(CompiledPbr, bool), String> {
+    let statuses = collect_upstream_statuses(state, upstreams);
+    let now = unix_now();
+
+    let compiled = {
+        let mut rt = state
+            .routing_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        compile_pbr_script(
+            &state.config.interface,
+            upstreams,
+            &statuses,
+            rules,
+            state.dns_resolver.as_ref(),
+            &mut rt.grace_cache,
+            now,
+        )?
+    };
+
+    let should_apply = {
+        let rt = state
+            .routing_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        force_apply || rt.last_applied_script.as_deref() != Some(compiled.script.as_str())
+    };
+
+    if should_apply {
+        state
+            .pbr_backend
+            .apply_nft_script(&compiled.script)
+            .map_err(|e| e.to_string())?;
+    }
+
+    {
+        let mut rt = state
+            .routing_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rt.last_refresh_at = Some(now);
+        rt.resolved_v4_count = compiled.resolved_v4_count;
+        rt.resolved_v6_count = compiled.resolved_v6_count;
+        if should_apply {
+            rt.last_applied_script = Some(compiled.script.clone());
+        }
+    }
+
+    Ok((compiled, should_apply))
+}
+
+fn handle_list_upstreams(state: &ApiState) -> ApiResponse {
+    let _guard = state.upstream_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let store = match UpstreamStore::load(&state.upstreams_path) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::error(500, "upstream_store_read_failed", e),
+    };
+    let rule_store = match RoutingRuleStore::load(&state.routing_rules_path) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::error(500, "routing_store_read_failed", e),
+    };
+
+    let upstreams: Vec<UpstreamPublicStatus> = store
+        .upstreams
+        .iter()
+        .map(|u| {
+            let rt = state.upstream_backend.status(u);
+            UpstreamPublicStatus::from_config_and_runtime(u, &rt)
+        })
+        .collect();
+
+    let routing = {
+        let rt = state
+            .routing_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RoutingStatusSummary {
+            rule_count: rule_store.rules.len(),
+            resolved_v4_count: rt.resolved_v4_count,
+            resolved_v6_count: rt.resolved_v6_count,
+            last_refresh_at: rt.last_refresh_at,
+            nft_table: NFT_TABLE_NAME.to_string(),
+        }
+    };
+
+    ApiResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "upstreams": upstreams,
+            "routing": routing,
+        }),
+    )
+}
+
+fn handle_upsert_upstream(state: &ApiState, body: &[u8]) -> ApiResponse {
+    let payload: UpsertUpstreamRequest = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => return ApiResponse::error(400, "invalid_json", e.to_string()),
+    };
+
+    // 1. Fail-closed validation of all user-supplied fields before acquiring lock or mutating state.
+    if let Err(e) = validate_upstream_slug(&payload.slug) {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+    if let Err(e) = validate_wg_key("private_key", &payload.private_key) {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+    if let Err(e) = validate_wg_key("peer_public_key", &payload.peer_public_key) {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+    let preshared_key = match payload.preshared_key {
+        Some(psk) if psk.is_empty() => None,
+        Some(psk) => {
+            if let Err(e) = validate_wg_key("preshared_key", &psk) {
+                return ApiResponse::error(400, "validation_failed", e.to_string());
+            }
+            Some(psk)
+        }
+        None => None,
+    };
+    let normalized_cidr = match validate_address_cidr(&payload.address_cidr) {
+        Ok(nets) => nets
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(e) => return ApiResponse::error(400, "validation_failed", e.to_string()),
+    };
+    let endpoint = match validate_endpoint(&payload.endpoint) {
+        Ok(ep) => ep,
+        Err(e) => return ApiResponse::error(400, "validation_failed", e.to_string()),
+    };
+    let dns_servers = match validate_dns_servers(&payload.dns_servers) {
+        Ok(d) => d,
+        Err(e) => return ApiResponse::error(400, "validation_failed", e.to_string()),
+    };
+    let mtu = match payload.mtu {
+        Some(m) => match validate_mtu(m) {
+            Ok(v) => v,
+            Err(e) => return ApiResponse::error(400, "validation_failed", e.to_string()),
+        },
+        None => DEFAULT_UPSTREAM_MTU,
+    };
+    let persistent_keepalive = match payload.persistent_keepalive {
+        Some(v) => match validate_keepalive(v) {
+            Ok(0) => None,
+            Ok(k) => Some(k),
+            Err(e) => return ApiResponse::error(400, "validation_failed", e.to_string()),
+        },
+        None => None,
+    };
+    if let Some(tid) = payload.table_id
+        && let Err(e) = validate_table_id(tid)
+    {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+
+    let _guard = state.upstream_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 2. Load store, resolve defaults/existing allocation, and enforce isolation & uniqueness.
+    let mut store = match UpstreamStore::load(&state.upstreams_path) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::error(500, "upstream_store_read_failed", e),
+    };
+    let previous = store.get(&payload.slug).cloned();
+
+    let table_id = match payload.table_id {
+        Some(tid) => tid,
+        None => match &previous {
+            Some(prev) => prev.table_id,
+            None => match store.allocate_table_id(Some(&payload.slug)) {
+                Ok(tid) => tid,
+                Err(e) => return ApiResponse::error(409, "table_exhausted", e),
+            },
+        },
+    };
+    if let Some(conflict) = store.find_table_conflict(table_id, Some(&payload.slug)) {
+        return ApiResponse::error(
+            409,
+            "table_id_conflict",
+            format!(
+                "table_id {} is already assigned to upstream '{}'",
+                table_id, conflict
+            ),
+        );
+    }
+
+    let interface = match &payload.interface {
+        Some(iface) if !iface.is_empty() => iface.clone(),
+        _ => match &previous {
+            Some(prev) if prev.table_id == table_id => prev.interface.clone(),
+            _ => default_interface_for_table(table_id),
+        },
+    };
+    if let Err(e) = validate_upstream_interface(&interface, &state.config.interface) {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+    if let Some(conflict) = store.find_interface_conflict(&interface, Some(&payload.slug)) {
+        return ApiResponse::error(
+            409,
+            "interface_conflict",
+            format!(
+                "interface '{}' is already assigned to upstream '{}'",
+                interface, conflict
+            ),
+        );
+    }
+
+    let upstream = UpstreamConfig {
+        slug: payload.slug.clone(),
+        interface,
+        table_id,
+        fwmark: fwmark_for_table(table_id),
+        private_key: payload.private_key,
+        address_cidr: normalized_cidr,
+        peer_public_key: payload.peer_public_key,
+        preshared_key,
+        endpoint,
+        dns_servers,
+        mtu,
+        persistent_keepalive,
+        kill_switch: payload.kill_switch.unwrap_or(true),
+        enabled: payload.enabled.unwrap_or(true),
+    };
+
+    // 3. Persist state atomically (0600) in `<state_dir>/upstreams.json`.
+    store.upsert(upstream.clone());
+    if let Err(e) = store.save_atomic(&state.upstreams_path) {
+        return ApiResponse::error(500, "upstream_store_write_failed", e);
+    }
+
+    // 4. If interface or table_id changed on update, tear down the old isolated resources first.
+    if let Some(prev) = &previous
+        && (prev.interface != upstream.interface || prev.table_id != upstream.table_id)
+    {
+        let _ = state
+            .upstream_backend
+            .tear_down(prev, &state.config.interface);
+    }
+
+    // 5. Bring up or tear down the isolated upstream tunnel according to `enabled`.
+    let rules = RoutingRuleStore::load(&state.routing_rules_path)
+        .map(|s| s.rules)
+        .unwrap_or_default();
+
+    if upstream.enabled {
+        if let Err(e) = state
+            .upstream_backend
+            .bring_up(&upstream, &state.config.interface)
+        {
+            // Re-apply PBR so kill_switch engages fail-closed if bring_up failed.
+            let _ = apply_pbr_locked(state, &store.upstreams, &rules, true);
+            return ApiResponse::error(500, "upstream_bring_up_failed", e.to_string());
+        }
+    } else if let Err(e) = state
+        .upstream_backend
+        .tear_down(&upstream, &state.config.interface)
+    {
+        return ApiResponse::error(500, "upstream_tear_down_failed", e.to_string());
+    }
+
+    // 6. Re-apply PBR nftables table (`table inet walkabout_vpn_pbr`).
+    if let Err(e) = apply_pbr_locked(state, &store.upstreams, &rules, true) {
+        return ApiResponse::error(500, "pbr_apply_failed", e);
+    }
+
+    let rt = state.upstream_backend.status(&upstream);
+    let public_status = UpstreamPublicStatus::from_config_and_runtime(&upstream, &rt);
+
+    ApiResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "upstream": public_status,
+        }),
+    )
+}
+
+fn handle_remove_upstream(state: &ApiState, body: &[u8]) -> ApiResponse {
+    let payload: RemoveUpstreamRequest = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => return ApiResponse::error(400, "invalid_json", e.to_string()),
+    };
+    if let Err(e) = validate_upstream_slug(&payload.slug) {
+        return ApiResponse::error(400, "validation_failed", e.to_string());
+    }
+
+    let _guard = state.upstream_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut store = match UpstreamStore::load(&state.upstreams_path) {
+        Ok(s) => s,
+        Err(e) => return ApiResponse::error(500, "upstream_store_read_failed", e),
+    };
+    let Some(removed) = store.remove(&payload.slug) else {
+        return ApiResponse::error(
+            404,
+            "upstream_not_found",
+            format!("upstream '{}' not found", payload.slug),
+        );
+    };
+
+    // Tear down link/route/rule first (never touches primary interface).
+    if let Err(e) = state
+        .upstream_backend
+        .tear_down(&removed, &state.config.interface)
+    {
+        return ApiResponse::error(500, "upstream_tear_down_failed", e.to_string());
+    }
+
+    if let Err(e) = store.save_atomic(&state.upstreams_path) {
+        return ApiResponse::error(500, "upstream_store_write_failed", e);
+    }
+
+    let rules = RoutingRuleStore::load(&state.routing_rules_path)
+        .map(|s| s.rules)
+        .unwrap_or_default();
+    if let Err(e) = apply_pbr_locked(state, &store.upstreams, &rules, true) {
+        return ApiResponse::error(500, "pbr_apply_failed", e);
+    }
+
+    ApiResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "removed": payload.slug,
+        }),
+    )
+}
+
+fn handle_sync_routing(state: &ApiState, body: &[u8]) -> ApiResponse {
+    let payload: SyncRoutingRequest = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => return ApiResponse::error(400, "invalid_json", e.to_string()),
+    };
+
+    // 1. Validate every rule fail-closed before persisting or applying nftables.
+    let mut normalized_rules: Vec<RoutingRule> = Vec::with_capacity(payload.rules.len());
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for rule in &payload.rules {
+        let clean = match rule.validate_and_normalize() {
+            Ok(r) => r,
+            Err(e) => return ApiResponse::error(400, "validation_failed", e),
+        };
+        if !seen_ids.insert(clean.id.clone()) {
+            return ApiResponse::error(
+                400,
+                "duplicate_rule",
+                format!("duplicate routing rule id '{}'", clean.id),
+            );
+        }
+        normalized_rules.push(clean);
+    }
+
+    let _guard = state.upstream_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 2. Persist rules atomically (0600) in `<state_dir>/routing-rules.json`.
+    let rule_store = RoutingRuleStore {
+        rules: normalized_rules,
+    };
+    if let Err(e) = rule_store.save_atomic(&state.routing_rules_path) {
+        return ApiResponse::error(500, "routing_store_write_failed", e);
+    }
+
+    // 3. Load upstreams, resolve domains with grace cache, compile & atomically apply nftables.
+    let upstreams = match UpstreamStore::load(&state.upstreams_path) {
+        Ok(s) => s.upstreams,
+        Err(e) => return ApiResponse::error(500, "upstream_store_read_failed", e),
+    };
+
+    let (compiled, _) = match apply_pbr_locked(state, &upstreams, &rule_store.rules, true) {
+        Ok(res) => res,
+        Err(e) => return ApiResponse::error(500, "pbr_apply_failed", e),
+    };
+
+    ApiResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "applied_rules": compiled.applied_rules,
+            "resolved_v4_count": compiled.resolved_v4_count,
+            "resolved_v6_count": compiled.resolved_v6_count,
+            "warnings": compiled.warnings,
+        }),
+    )
 }

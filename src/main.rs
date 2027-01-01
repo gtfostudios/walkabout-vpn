@@ -18,7 +18,9 @@ use walkabout_vpn::config::{
     write_file_atomic_0600, write_file_atomic_mode,
 };
 use walkabout_vpn::config_file::WgConfigDocument;
+use walkabout_vpn::routing::{RealDnsResolver, RealPbrBackend, detect_nft_binary};
 use walkabout_vpn::server::run_daemon;
+use walkabout_vpn::upstream::{RealUpstreamBackend, detect_ip_binary};
 use walkabout_vpn::validate::{validate_cidr_list, validate_interface_name, validate_sha256_hex};
 use walkabout_vpn::wireguard::{RealWgBackend, WgBackend, read_ip_forward};
 
@@ -176,8 +178,24 @@ fn cmd_serve(args: ServeArgs) -> Result<(), String> {
     let config = Config::load(&config_path)?;
     let state_dir = config.effective_state_dir(&config_path);
     let paused_path = config.paused_peers_path(&config_path);
-    let backend = Arc::new(RealWgBackend::new(config.resolve_wg_bin(), state_dir));
-    let api_state = Arc::new(ApiState::new(config, backend, paused_path)?);
+    let wg_bin = config.resolve_wg_bin();
+    let backend = Arc::new(RealWgBackend::new(wg_bin.clone(), state_dir.clone()));
+    let upstream_backend = Arc::new(RealUpstreamBackend::new(
+        wg_bin,
+        detect_ip_binary(),
+        state_dir.clone(),
+    ));
+    let pbr_backend = Arc::new(RealPbrBackend::new(detect_nft_binary()));
+    let dns_resolver = Arc::new(RealDnsResolver);
+    let api_state = Arc::new(ApiState::with_backends(
+        config,
+        backend,
+        paused_path,
+        state_dir,
+        upstream_backend,
+        pbr_backend,
+        dns_resolver,
+    )?);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

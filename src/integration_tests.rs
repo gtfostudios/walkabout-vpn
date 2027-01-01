@@ -3,7 +3,9 @@
 use crate::api::{ApiRequest, ApiState, RequestContext, TransportKind, handle_request};
 use crate::auth::{generate_bearer_token, generate_self_signed_tls_cert, sha256_hex};
 use crate::config::{Config, RemoteConfig, write_file_atomic_0600, write_file_atomic_mode};
-use crate::server::{load_tls_server_config, spawn_https_listener};
+use crate::routing::{MockDnsResolver, MockPbrBackend};
+use crate::server::{load_tls_server_config, spawn_dns_refresh_task, spawn_https_listener};
+use crate::upstream::{MockUpstreamBackend, UpstreamRuntimeStatus};
 use crate::wireguard::{MockWgBackend, WgBackend, WgPeerDump, unix_now};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -16,9 +18,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{Value, json};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
@@ -32,6 +35,9 @@ struct TestEnv {
     wg_conf: PathBuf,
     paused_path: PathBuf,
     backend: Arc<MockWgBackend>,
+    upstream_backend: Arc<MockUpstreamBackend>,
+    pbr_backend: Arc<MockPbrBackend>,
+    dns_resolver: Arc<MockDnsResolver>,
     state: Arc<ApiState>,
     token: String,
     tls_cert_path: PathBuf,
@@ -142,13 +148,30 @@ impl TestEnv {
         };
 
         let paused_path = dir.join("paused-peers.json");
-        let state = Arc::new(ApiState::new(config, backend.clone(), paused_path.clone()).unwrap());
+        let upstream_backend = Arc::new(MockUpstreamBackend::new());
+        let pbr_backend = Arc::new(MockPbrBackend::new());
+        let dns_resolver = Arc::new(MockDnsResolver::new());
+        let state = Arc::new(
+            ApiState::with_backends(
+                config,
+                backend.clone(),
+                paused_path.clone(),
+                dir.clone(),
+                upstream_backend.clone(),
+                pbr_backend.clone(),
+                dns_resolver.clone(),
+            )
+            .unwrap(),
+        );
 
         Self {
             dir,
             wg_conf,
             paused_path,
             backend,
+            upstream_backend,
+            pbr_backend,
+            dns_resolver,
             state,
             token,
             tls_cert_path,
@@ -905,5 +928,547 @@ fn unknown_route_returns_404_and_invalid_json_returns_400() {
         ctx(),
     );
     assert_eq!(r400.status, 400);
+}
+
+#[test]
+fn upstream_lifecycle_redacts_secrets_isolates_wg0_and_auto_assigns_tables() {
+    let env = TestEnv::new("upstream-lifecycle", vec![]);
+    let before_wg0_hash = sha256_hex(&fs::read(&env.wg_conf).unwrap());
+    let ctx = || RequestContext {
+        transport: TransportKind::UnixSocket,
+        peer_ip: None,
+    };
+
+    let up_priv = test_key(61);
+    let up_peer = test_key(62);
+    let up_psk = test_key(63);
+
+    // 1. Create first upstream -> auto table_id=201, fwmark=0x201 (513), interface=wgu201
+    let r1 = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "pia-uk",
+                "private_key": up_priv,
+                "address_cidr": "10.200.0.2/32",
+                "peer_public_key": up_peer,
+                "preshared_key": up_psk,
+                "endpoint": "198.51.100.10:1337",
+                "dns_servers": ["10.0.0.243"],
+                "mtu": 1420,
+                "persistent_keepalive": 25,
+                "kill_switch": true,
+                "enabled": true
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(r1.status, 200);
+    let r1_text = String::from_utf8(r1.body.clone()).unwrap();
+    assert!(!r1_text.contains(&up_priv));
+    assert!(!r1_text.contains(&up_psk));
+
+    let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["upstream"]["slug"], "pia-uk");
+    assert_eq!(j1["upstream"]["interface"], "wgu201");
+    assert_eq!(j1["upstream"]["table_id"], 201);
+    assert_eq!(j1["upstream"]["fwmark"], 0x201);
+    assert_eq!(j1["upstream"]["running"], true);
+    assert_eq!(j1["upstream"]["enabled"], true);
+    assert_eq!(j1["upstream"]["kill_switch"], true);
+    assert!(env.upstream_backend.is_running("wgu201"));
+
+    // Verify upstreams.json exists with 0600 permissions.
+    let upstreams_file = env.dir.join("upstreams.json");
+    assert!(upstreams_file.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&upstreams_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. Second upstream auto-assigns table_id=202, interface=wgu202, fwmark=0x202
+    let r2 = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "mullvad-se",
+                "private_key": test_key(64),
+                "address_cidr": "10.64.0.2/32,fc00:bbbb::2/128",
+                "peer_public_key": test_key(65),
+                "endpoint": "se-got.relays.mullvad.net:51820"
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(r2.status, 200);
+    let j2: Value = serde_json::from_slice(&r2.body).unwrap();
+    assert_eq!(j2["upstream"]["table_id"], 202);
+    assert_eq!(j2["upstream"]["interface"], "wgu202");
+    assert_eq!(j2["upstream"]["fwmark"], 0x202);
+
+    // 3. Conflict check: reusing table_id 201 for a different slug returns 409
+    let conflict = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "proton-ch",
+                "table_id": 201,
+                "private_key": test_key(66),
+                "address_cidr": "10.2.0.2/32",
+                "peer_public_key": test_key(67),
+                "endpoint": "198.51.100.20:51820"
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(conflict.status, 409);
+
+    // 4. Disable pia-uk -> tears down wgu201 while keeping table_id=201
+    let r_disable = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "pia-uk",
+                "private_key": up_priv,
+                "address_cidr": "10.200.0.2/32",
+                "peer_public_key": up_peer,
+                "endpoint": "198.51.100.10:1337",
+                "enabled": false
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(r_disable.status, 200);
+    let jd: Value = serde_json::from_slice(&r_disable.body).unwrap();
+    assert_eq!(jd["upstream"]["table_id"], 201);
+    assert_eq!(jd["upstream"]["enabled"], false);
+    assert_eq!(jd["upstream"]["running"], false);
+    assert!(!env.upstream_backend.is_running("wgu201"));
+
+    // 5. GET /v1/upstreams lists both without secrets
+    let list = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "GET".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: Vec::new(),
+        },
+        ctx(),
+    );
+    assert_eq!(list.status, 200);
+    let list_text = String::from_utf8(list.body.clone()).unwrap();
+    assert!(!list_text.contains(&up_priv));
+    assert!(!list_text.contains(&up_psk));
+    let lj: Value = serde_json::from_slice(&list.body).unwrap();
+    assert_eq!(lj["ok"], true);
+    assert_eq!(lj["upstreams"].as_array().unwrap().len(), 2);
+    assert_eq!(lj["routing"]["nft_table"], "walkabout_vpn_pbr");
+
+    // 6. Remove mullvad-se
+    let rm = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams/remove".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({ "slug": "mullvad-se" })).unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(rm.status, 200);
+    let rmj: Value = serde_json::from_slice(&rm.body).unwrap();
+    assert_eq!(rmj["ok"], true);
+    assert_eq!(rmj["removed"], "mullvad-se");
+    assert!(!env.upstream_backend.is_running("wgu202"));
+
+    // 7. Primary wg0.conf and wg0 backend MUST be 100% untouched.
+    assert_eq!(sha256_hex(&fs::read(&env.wg_conf).unwrap()), before_wg0_hash);
+    assert!(env.backend.recorded_calls().is_empty());
+}
+
+#[test]
+fn upstream_validation_rejects_primary_interface_bad_table_and_injections() {
+    let env = TestEnv::new("upstream-validate", vec![]);
+    let ctx = || RequestContext {
+        transport: TransportKind::UnixSocket,
+        peer_ip: None,
+    };
+
+    let bad_payloads = vec![
+        // Attempting to hijack primary interface wg0
+        json!({
+            "slug": "hijack",
+            "interface": "wg0",
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "198.51.100.1:51820"
+        }),
+        // Out-of-range routing table ID
+        json!({
+            "slug": "bad-tid",
+            "table_id": 199,
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "198.51.100.1:51820"
+        }),
+        json!({
+            "slug": "bad-tid-hi",
+            "table_id": 251,
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "198.51.100.1:51820"
+        }),
+        // Shell metacharacters in slug / interface / endpoint
+        json!({
+            "slug": "bad;slug",
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "198.51.100.1:51820"
+        }),
+        json!({
+            "slug": "ok-slug",
+            "interface": "wgu201;sh",
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "198.51.100.1:51820"
+        }),
+        json!({
+            "slug": "ok-slug",
+            "private_key": test_key(70),
+            "address_cidr": "10.0.0.2/32",
+            "peer_public_key": test_key(71),
+            "endpoint": "evil.com;rm -rf /:51820"
+        }),
+    ];
+
+    for payload in bad_payloads {
+        let resp = handle_request(
+            &env.state,
+            ApiRequest {
+                method: "POST".into(),
+                path: "/v1/upstreams".into(),
+                authorization: None,
+                body: serde_json::to_vec(&payload).unwrap(),
+            },
+            ctx(),
+        );
+        assert_eq!(resp.status, 400);
+    }
+
+    assert!(env.upstream_backend.recorded_calls().is_empty());
+    assert_eq!(env.pbr_backend.applied_count(), 0);
+}
+
+#[test]
+fn routing_sync_generates_nftables_handles_kill_switch_and_dns_warnings() {
+    let env = TestEnv::new("routing-pbr", vec![]);
+    let ctx = || RequestContext {
+        transport: TransportKind::UnixSocket,
+        peer_ip: None,
+    };
+
+    // 1. Add upstream pia-uk (running, kill_switch=true)
+    let up_resp = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "pia-uk",
+                "private_key": test_key(80),
+                "address_cidr": "10.200.0.2/32",
+                "peer_public_key": test_key(81),
+                "endpoint": "198.51.100.10:1337",
+                "kill_switch": true,
+                "enabled": true
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(up_resp.status, 200);
+
+    // Seed mock DNS (dual-stack + one failing domain for graceful warning)
+    env.dns_resolver.set_records(
+        "bbc.co.uk",
+        vec![
+            IpAddr::V4(Ipv4Addr::new(151, 101, 0, 81)),
+            IpAddr::V6(Ipv6Addr::new(0x2a04, 0x4e42, 0, 0, 0, 0, 0, 0x81)),
+        ],
+    );
+    env.dns_resolver
+        .set_error("nxdomain.invalid", "NXDOMAIN");
+
+    // 2. Sync rules (global + per-user with bare IP and CIDR, int and string IDs)
+    let sync = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/routing/sync".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "rules": [
+                    {
+                        "id": 1,
+                        "upstream_slug": "pia-uk",
+                        "scope": "global",
+                        "source_ips": [],
+                        "domains": ["bbc.co.uk", "nxdomain.invalid"],
+                        "cidrs": ["198.51.100.0/24"],
+                        "enabled": true
+                    },
+                    {
+                        "id": "rule-user-alice",
+                        "upstream_slug": "pia-uk",
+                        "scope": "user",
+                        "source_ips": ["10.99.0.2", "10.99.0.3/32"],
+                        "domains": [],
+                        "cidrs": ["203.0.113.0/24"],
+                        "enabled": true
+                    }
+                ]
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(sync.status, 200);
+    let sj: Value = serde_json::from_slice(&sync.body).unwrap();
+    assert_eq!(sj["ok"], true);
+    assert_eq!(sj["applied_rules"], 2);
+    assert_eq!(sj["resolved_v4_count"], 3);
+    assert_eq!(sj["resolved_v6_count"], 1);
+    assert_eq!(sj["warnings"].as_array().unwrap().len(), 1);
+
+    // Check generated nftables script
+    let script = env.pbr_backend.last_script().unwrap();
+    assert!(script.contains("table inet walkabout_vpn_pbr"));
+    assert!(script.contains("iifname \"wg0\" ip daddr @pbr_v4_"));
+    assert!(script.contains("meta mark set 0x201"));
+    assert!(script.contains("ip saddr { 10.99.0.2/31 }")); // 10.99.0.2/32 + 10.99.0.3/32 aggregated!
+    assert!(script.contains("iifname \"wg0\" ip6 daddr @pbr_v6_"));
+    assert!(script.contains("oifname \"wgu201\" masquerade"));
+    assert!(!script.contains(" drop\n"));
+
+    // Verify GET /v1/upstreams reflects routing stats
+    let list = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "GET".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: Vec::new(),
+        },
+        ctx(),
+    );
+    let lj: Value = serde_json::from_slice(&list.body).unwrap();
+    assert_eq!(lj["routing"]["rule_count"], 2);
+    assert_eq!(lj["routing"]["resolved_v4_count"], 3);
+    assert_eq!(lj["routing"]["resolved_v6_count"], 1);
+    assert!(lj["routing"]["last_refresh_at"].as_u64().is_some());
+    assert_eq!(lj["routing"]["nft_table"], "walkabout_vpn_pbr");
+
+    // 3. Simulate upstream tunnel drop while enabled=true & kill_switch=true -> fail-closed drop!
+    env.upstream_backend
+        .set_runtime_status("wgu201", UpstreamRuntimeStatus::default());
+    let changed = env.state.refresh_pbr_if_changed().unwrap();
+    assert!(changed);
+    let ks_script = env.pbr_backend.last_script().unwrap();
+    assert!(ks_script.contains(" drop\n"));
+    assert!(!ks_script.contains("meta mark set 0x201"));
+    assert!(!ks_script.contains("oifname \"wgu201\" masquerade"));
+}
+
+#[tokio::test]
+async fn background_dns_refresh_reapplies_only_on_ip_change_and_respects_shutdown() {
+    let env = TestEnv::new("bg-dns-refresh", vec![]);
+    let ctx = || RequestContext {
+        transport: TransportKind::UnixSocket,
+        peer_ip: None,
+    };
+
+    // Bring up upstream and sync a domain rule
+    let up = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/upstreams".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "slug": "pia-us",
+                "private_key": test_key(85),
+                "address_cidr": "10.201.0.2/32",
+                "peer_public_key": test_key(86),
+                "endpoint": "198.51.100.55:1337"
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(up.status, 200);
+
+    env.dns_resolver.set_records(
+        "cdn.example.com",
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+    );
+    let sync = handle_request(
+        &env.state,
+        ApiRequest {
+            method: "POST".into(),
+            path: "/v1/routing/sync".into(),
+            authorization: None,
+            body: serde_json::to_vec(&json!({
+                "rules": [{
+                    "id": "cdn-1",
+                    "upstream_slug": "pia-us",
+                    "scope": "global",
+                    "domains": ["cdn.example.com"],
+                    "enabled": true
+                }]
+            }))
+            .unwrap(),
+        },
+        ctx(),
+    );
+    assert_eq!(sync.status, 200);
+    let count_after_sync = env.pbr_backend.applied_count();
+
+    // Start fast interval background task
+    let (tx, rx) = watch::channel(false);
+    let handle = spawn_dns_refresh_task(env.state.clone(), Duration::from_millis(40), rx);
+
+    // Wait for >=2 ticks with unchanged DNS -> nftables must NOT be reapplied unnecessarily
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert_eq!(env.pbr_backend.applied_count(), count_after_sync);
+
+    // Rotate CDN IP -> background task detects change and reapplies nftables (retaining grace IP!)
+    env.dns_resolver.set_records(
+        "cdn.example.com",
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))],
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(env.pbr_backend.applied_count(), count_after_sync + 1);
+    let updated_script = env.pbr_backend.last_script().unwrap();
+    assert!(updated_script.contains("203.0.113.10/32"));
+    assert!(updated_script.contains("203.0.113.20/32"));
+
+    // Graceful shutdown via watch channel exits cleanly
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), handle.join)
+        .await
+        .expect("background refresh task did not shut down cleanly")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn real_https_tls_upstream_and_routing_endpoints_end_to_end() {
+    let env = TestEnv::new("https-upstream-e2e", vec!["127.0.0.1/32".into()]);
+    let tls_cfg = load_tls_server_config(&env.tls_cert_path, &env.tls_key_path).unwrap();
+    let (tx, rx) = watch::channel(false);
+
+    let (bound_addr, handle) = spawn_https_listener("127.0.0.1:0", tls_cfg, env.state.clone(), rx)
+        .await
+        .unwrap();
+
+    env.dns_resolver.set_records(
+        "ipleak.net",
+        vec![IpAddr::V4(Ipv4Addr::new(95, 85, 16, 212))],
+    );
+
+    let priv_key = test_key(91);
+    let (st, created) = send_https_request(
+        bound_addr,
+        &env.tls_fingerprint,
+        Method::POST,
+        "/v1/upstreams",
+        Some(&env.token),
+        Some(json!({
+            "slug": "pia-nl",
+            "private_key": priv_key,
+            "address_cidr": "10.205.0.2/32",
+            "peer_public_key": test_key(92),
+            "endpoint": "198.51.100.77:1337"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(created["upstream"]["slug"], "pia-nl");
+    assert_eq!(created["upstream"]["interface"], "wgu201");
+    assert!(created["upstream"].get("private_key").is_none());
+
+    let (st, synced) = send_https_request(
+        bound_addr,
+        &env.tls_fingerprint,
+        Method::POST,
+        "/v1/routing/sync",
+        Some(&env.token),
+        Some(json!({
+            "rules": [{
+                "id": "leak-check",
+                "upstream_slug": "pia-nl",
+                "scope": "global",
+                "domains": ["ipleak.net"],
+                "enabled": true
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(synced["applied_rules"], 1);
+    assert_eq!(synced["resolved_v4_count"], 1);
+
+    let (st, listed) = send_https_request(
+        bound_addr,
+        &env.tls_fingerprint,
+        Method::GET,
+        "/v1/upstreams",
+        Some(&env.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(listed["upstreams"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["routing"]["rule_count"], 1);
+
+    let (st, removed) = send_https_request(
+        bound_addr,
+        &env.tls_fingerprint,
+        Method::POST,
+        "/v1/upstreams/remove",
+        Some(&env.token),
+        Some(json!({ "slug": "pia-nl" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(removed["removed"], "pia-nl");
+
+    let _ = tx.send(true);
+    let _ = handle.join.await;
 }
 

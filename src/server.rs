@@ -7,6 +7,7 @@ use crate::api::{
     ApiRequest, ApiResponse, ApiState, MAX_BODY_BYTES, RequestContext, TransportKind,
     handle_request,
 };
+use crate::routing::DNS_REFRESH_INTERVAL_SECS;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -364,7 +365,46 @@ fn to_hyper_response(resp: ApiResponse) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-/// Run the full daemon (local socket/pipe + optional remote HTTPS) until shutdown signal fires.
+/// Spawn the periodic background DNS refresh task (every 300s in production) that
+/// re-resolves routing rule domains and reapplies `nftables` only when IPs or tunnel state change.
+pub fn spawn_dns_refresh_task(
+    state: Arc<ApiState>,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> ListenerHandle {
+    let join = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate t=0 tick so first refresh runs after `interval`.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let st = state.clone();
+                    match tokio::task::spawn_blocking(move || st.refresh_pbr_if_changed()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            eprintln!("walkabout-vpn: background PBR DNS refresh error: {}", err);
+                        }
+                        Err(err) => {
+                            eprintln!("walkabout-vpn: background PBR DNS refresh task failed: {}", err);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    ListenerHandle { join }
+}
+
+/// Run the full daemon (local socket/pipe + optional remote HTTPS + PBR DNS refresh) until shutdown signal fires.
 pub async fn run_daemon(
     state: Arc<ApiState>,
     shutdown_tx: watch::Sender<bool>,
@@ -433,7 +473,14 @@ pub async fn run_daemon(
         handles.push(handle);
     }
 
-    // 3. Wait for SIGINT / SIGTERM or external shutdown notification.
+    // 3. Start background DNS refresh & PBR convergence interval task (every 300s).
+    handles.push(spawn_dns_refresh_task(
+        state.clone(),
+        Duration::from_secs(DNS_REFRESH_INTERVAL_SECS),
+        shutdown_rx.clone(),
+    ));
+
+    // 4. Wait for SIGINT / SIGTERM or external shutdown notification.
     let mut wait_rx = shutdown_rx.clone();
     tokio::select! {
         _ = wait_for_os_signal() => {
@@ -448,7 +495,7 @@ pub async fn run_daemon(
         } => {}
     }
 
-    // 4. Join listener tasks so Unix socket cleanup runs cleanly.
+    // 5. Join listener & background tasks so Unix socket cleanup runs cleanly.
     for handle in handles {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle.join).await;
     }

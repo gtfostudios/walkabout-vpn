@@ -5,7 +5,9 @@ pub mod auth;
 pub mod config;
 pub mod config_file;
 pub mod paused;
+pub mod routing;
 pub mod server;
+pub mod upstream;
 pub mod validate;
 pub mod wireguard;
 

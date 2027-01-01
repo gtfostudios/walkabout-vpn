@@ -87,22 +87,22 @@ pub trait WgBackend: Send + Sync {
     fn wg_binary_path(&self) -> Option<PathBuf>;
 }
 
-/// RAII guard for temporary 0600 preshared-key files passed to `wg set ... preshared-key <file>`.
+/// RAII guard for temporary 0600 secret files passed to `wg set ... private-key|preshared-key <file>`.
 /// Always overwrites contents with zeroes and unlinks the file on drop.
-struct TempSecretFile {
+pub struct TempSecretFile {
     path: PathBuf,
     len: usize,
 }
 
 impl TempSecretFile {
-    fn create_0600(dir: &Path, secret: &str) -> Result<Self, WgError> {
+    pub fn create_0600(dir: &Path, secret: &str) -> Result<Self, WgError> {
         fs::create_dir_all(dir)
             .map_err(|e| WgError::Io(format!("failed to create temp dir '{}': {}", dir.display(), e)))?;
         let mut rand_bytes = [0u8; 12];
         getrandom::fill(&mut rand_bytes)
             .map_err(|e| WgError::Io(format!("csprng error: {}", e)))?;
         let path = dir.join(format!(
-            ".wg-psk-{}-{}.tmp",
+            ".wg-secret-{}-{}.tmp",
             std::process::id(),
             hex::encode(rand_bytes)
         ));
@@ -117,11 +117,11 @@ impl TempSecretFile {
         }
         let mut file = opts
             .open(&path)
-            .map_err(|e| WgError::Io(format!("failed to create temp PSK file: {}", e)))?;
+            .map_err(|e| WgError::Io(format!("failed to create temp secret file: {}", e)))?;
 
         if let Err(e) = file.write_all(payload.as_bytes()).and_then(|_| file.flush()) {
             let _ = fs::remove_file(&path);
-            return Err(WgError::Io(format!("failed to write temp PSK file: {}", e)));
+            return Err(WgError::Io(format!("failed to write temp secret file: {}", e)));
         }
 
         #[cfg(unix)]
@@ -136,7 +136,7 @@ impl TempSecretFile {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
