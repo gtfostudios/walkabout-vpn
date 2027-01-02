@@ -991,6 +991,7 @@ fn apply_pbr_locked(
             .unwrap_or_else(|e| e.into_inner());
         compile_pbr_script(
             &state.config.interface,
+            &state.config.lan_pbr,
             upstreams,
             &statuses,
             rules,
@@ -1009,6 +1010,17 @@ fn apply_pbr_locked(
     };
 
     if should_apply {
+        #[cfg(target_os = "linux")]
+        if state.config.lan_pbr.enabled && !state.config.lan_pbr.interface.is_empty() {
+            // Suppress ICMP redirects for router-on-a-stick LAN clients and ensure IPv4 forwarding.
+            let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/send_redirects", b"0\n");
+            let iface_sysctl = format!(
+                "/proc/sys/net/ipv4/conf/{}/send_redirects",
+                state.config.lan_pbr.interface
+            );
+            let _ = std::fs::write(&iface_sysctl, b"0\n");
+        }
         state
             .pbr_backend
             .apply_nft_script(&compiled.script)

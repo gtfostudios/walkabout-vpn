@@ -6,7 +6,7 @@
 // - When an enabled upstream is NOT running and `kill_switch == true`, matching traffic
 //   is dropped in both `prerouting` and `forward` to prevent ISP leaks.
 
-use crate::config::write_file_atomic_0600;
+use crate::config::{LanPbrConfig, write_file_atomic_0600};
 use crate::upstream::{UpstreamConfig, UpstreamRuntimeStatus, detect_unix_binary};
 use crate::validate::{
     validate_domain, validate_interface_name, validate_ip_or_cidr_list, validate_rule_id,
@@ -439,8 +439,10 @@ struct RuleGroupDestinations {
 
 /// Resolve rule domains (using 15-minute grace cache), merge static CIDRs, and compile
 /// an atomic `nft -f -` script for `table inet walkabout_vpn_pbr`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_pbr_script(
     wg_interface: &str,
+    lan_pbr: &LanPbrConfig,
     upstreams: &[UpstreamConfig],
     upstream_statuses: &HashMap<String, UpstreamRuntimeStatus>,
     rules: &[RoutingRule],
@@ -449,6 +451,16 @@ pub fn compile_pbr_script(
     now_epoch: u64,
 ) -> Result<CompiledPbr, String> {
     validate_interface_name(wg_interface).map_err(|e| e.to_string())?;
+    let lan_iface: Option<&str> = if lan_pbr.enabled {
+        let trimmed = lan_pbr.interface.trim();
+        if trimmed.is_empty() {
+            return Err("lan_pbr.interface must be set when lan_pbr.enabled = true".to_string());
+        }
+        validate_interface_name(trimmed).map_err(|e| e.to_string())?;
+        Some(trimmed)
+    } else {
+        None
+    };
 
     let upstream_map: HashMap<&str, &UpstreamConfig> =
         upstreams.iter().map(|u| (u.slug.as_str(), u)).collect();
@@ -642,6 +654,14 @@ pub fn compile_pbr_script(
                         "        iifname \"{}\" {}ip daddr @{} meta mark set 0x{:x}",
                         wg_interface, saddr_clause, set_name, fwmark
                     ));
+                    if group.is_global
+                        && let Some(lan) = lan_iface
+                    {
+                        prerouting_rules.push(format!(
+                            "        iifname \"{}\" ip daddr @{} meta mark set 0x{:x}",
+                            lan, set_name, fwmark
+                        ));
+                    }
                 }
                 RuleAction::KillSwitchDrop => {
                     let drop_line = format!(
@@ -650,6 +670,16 @@ pub fn compile_pbr_script(
                     );
                     prerouting_rules.push(drop_line.clone());
                     forward_rules.push(drop_line);
+                    if group.is_global
+                        && let Some(lan) = lan_iface
+                    {
+                        let lan_drop = format!(
+                            "        iifname \"{}\" ip daddr @{} drop",
+                            lan, set_name
+                        );
+                        prerouting_rules.push(lan_drop.clone());
+                        forward_rules.push(lan_drop);
+                    }
                 }
             }
         }
@@ -684,6 +714,14 @@ pub fn compile_pbr_script(
                         "        iifname \"{}\" {}ip6 daddr @{} meta mark set 0x{:x}",
                         wg_interface, saddr_clause, set_name, fwmark
                     ));
+                    if group.is_global
+                        && let Some(lan) = lan_iface
+                    {
+                        prerouting_rules.push(format!(
+                            "        iifname \"{}\" ip6 daddr @{} meta mark set 0x{:x}",
+                            lan, set_name, fwmark
+                        ));
+                    }
                 }
                 RuleAction::KillSwitchDrop => {
                     let drop_line = format!(
@@ -692,6 +730,16 @@ pub fn compile_pbr_script(
                     );
                     prerouting_rules.push(drop_line.clone());
                     forward_rules.push(drop_line);
+                    if group.is_global
+                        && let Some(lan) = lan_iface
+                    {
+                        let lan_drop = format!(
+                            "        iifname \"{}\" ip6 daddr @{} drop",
+                            lan, set_name
+                        );
+                        prerouting_rules.push(lan_drop.clone());
+                        forward_rules.push(lan_drop);
+                    }
                 }
             }
         }
@@ -734,7 +782,32 @@ pub fn compile_pbr_script(
     for iface in active_ifaces {
         script.push_str(&format!("        oifname \"{}\" masquerade\n", iface));
     }
+    if let Some(lan) = lan_iface {
+        // Hairpin masquerade so non-VPN LAN traffic routed via this gateway returns symmetrically.
+        script.push_str(&format!(
+            "        iifname \"{}\" oifname \"{}\" masquerade\n",
+            lan, lan
+        ));
+    }
     script.push_str("    }\n");
+
+    if let Some(lan) = lan_iface
+        && lan_pbr.redirect_dns_port > 0
+    {
+        // Redirect hardcoded external DNS (e.g. Chromecast 8.8.8.8:53) to local DNS so TVs
+        // get ad-blocking and resolve identical CDN IPs to the PBR destination sets.
+        script.push_str("    chain dns_prerouting {\n");
+        script.push_str("        type nat hook prerouting priority dstnat; policy accept;\n");
+        script.push_str(&format!(
+            "        iifname \"{}\" fib daddr type != local udp dport 53 redirect to :{}\n",
+            lan, lan_pbr.redirect_dns_port
+        ));
+        script.push_str(&format!(
+            "        iifname \"{}\" fib daddr type != local tcp dport 53 redirect to :{}\n",
+            lan, lan_pbr.redirect_dns_port
+        ));
+        script.push_str("    }\n");
+    }
     script.push_str("}\n");
 
     Ok(CompiledPbr {
@@ -865,6 +938,7 @@ mod tests {
         let mut cache = DnsGraceCache::new();
         let compiled = compile_pbr_script(
             "wg0",
+            &LanPbrConfig::default(),
             &[up],
             &statuses,
             &rules,
@@ -910,6 +984,7 @@ mod tests {
         let mut cache = DnsGraceCache::new();
         let compiled = compile_pbr_script(
             "wg0",
+            &LanPbrConfig::default(),
             &[up],
             &statuses,
             &rules,
@@ -953,6 +1028,7 @@ mod tests {
         let mut cache = DnsGraceCache::new();
         let compiled = compile_pbr_script(
             "wg0",
+            &LanPbrConfig::default(),
             &[up],
             &statuses,
             &rules,
@@ -984,5 +1060,73 @@ mod tests {
         assert!(parsed.cidrs.is_empty());
         let norm = parsed.validate_and_normalize().unwrap();
         assert_eq!(norm.domains, vec!["netflix.com"]);
+    }
+
+    #[test]
+    fn compile_pbr_emits_opt_in_lan_rules_hairpin_and_dns_redirect() {
+        let up = mk_upstream("proton-uk", 202, true, true);
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "proton-uk".into(),
+            UpstreamRuntimeStatus {
+                running: true,
+                online: true,
+                latest_handshake: 1000,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            },
+        );
+        let resolver = MockDnsResolver::new();
+        resolver.set_records("bbc.co.uk", vec![IpAddr::V4(Ipv4Addr::new(151, 101, 0, 81))]);
+
+        let rules = vec![
+            RoutingRule {
+                id: "global-uk".into(),
+                upstream_slug: "proton-uk".into(),
+                scope: "global".into(),
+                source_ips: vec![],
+                domains: vec!["bbc.co.uk".into()],
+                cidrs: vec![],
+                enabled: true,
+            },
+            RoutingRule {
+                id: "personal-only".into(),
+                upstream_slug: "proton-uk".into(),
+                scope: "user".into(),
+                source_ips: vec!["10.66.66.5/32".into()],
+                domains: vec![],
+                cidrs: vec!["203.0.113.0/24".into()],
+                enabled: true,
+            },
+        ];
+
+        let lan = LanPbrConfig {
+            enabled: true,
+            interface: "enp1s0".into(),
+            redirect_dns_port: 53,
+        };
+        let mut cache = DnsGraceCache::new();
+        let compiled = compile_pbr_script(
+            "wg0",
+            &lan,
+            &[up],
+            &statuses,
+            &rules,
+            &resolver,
+            &mut cache,
+            1000,
+        )
+        .unwrap();
+
+        let s = &compiled.script;
+        // BTreeMap sorts `is_global: false` (idx 0, personal) before `is_global: true` (idx 1, global).
+        assert!(s.contains("iifname \"wg0\" ip saddr { 10.66.66.5/32 } ip daddr @pbr_v4_0 meta mark set 0x202"));
+        assert!(s.contains("iifname \"wg0\" ip daddr @pbr_v4_1 meta mark set 0x202"));
+        assert!(s.contains("iifname \"enp1s0\" ip daddr @pbr_v4_1 meta mark set 0x202"));
+        // Personal WG-only rule must NOT leak onto LAN ingress.
+        assert!(!s.contains("iifname \"enp1s0\" ip daddr @pbr_v4_0"));
+        assert!(s.contains("iifname \"enp1s0\" oifname \"enp1s0\" masquerade"));
+        assert!(s.contains("iifname \"enp1s0\" fib daddr type != local udp dport 53 redirect to :53"));
+        assert!(s.contains("iifname \"enp1s0\" fib daddr type != local tcp dport 53 redirect to :53"));
     }
 }

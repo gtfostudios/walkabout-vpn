@@ -24,6 +24,22 @@ pub struct Config {
     pub state_dir: Option<PathBuf>,
     #[serde(default)]
     pub remote: RemoteConfig,
+    #[serde(default)]
+    pub lan_pbr: LanPbrConfig,
+}
+
+/// Optional LAN-ingress policy-based routing (off by default).
+/// When enabled, LAN clients using this host (or its VRRP VIP) as their gateway inherit global
+/// split-routing rules (`wguXXX`), with hairpin masquerading for non-VPN traffic and optional
+/// transparent DNS redirection for devices that hardcode external DNS (e.g. `8.8.8.8`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LanPbrConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default)]
+    pub redirect_dns_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +82,7 @@ impl Default for Config {
             wg_bin: None,
             state_dir: None,
             remote: RemoteConfig::default(),
+            lan_pbr: LanPbrConfig::default(),
         }
     }
 }
@@ -152,6 +169,12 @@ impl Config {
             && !hash.is_empty()
         {
             validate_sha256_hex("remote.token_sha256", hash).map_err(|e| e.to_string())?;
+        }
+        if self.lan_pbr.enabled {
+            if self.lan_pbr.interface.trim().is_empty() {
+                return Err("lan_pbr.interface must be set when lan_pbr.enabled = true".to_string());
+            }
+            validate_interface_name(&self.lan_pbr.interface).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
