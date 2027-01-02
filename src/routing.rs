@@ -808,6 +808,60 @@ pub fn compile_pbr_script(
         ));
         script.push_str("    }\n");
     }
+
+    // Per-upstream local DNS alias (`10.254.0.<table_id>:53` -> tunnel `dns_servers[0]:53`).
+    // Lets local split-horizon DNS forwarders (e.g. `server=/example.com/10.254.0.202`) query
+    // each upstream tunnel's internal DNS even when multiple tunnels share the same DNS IP
+    // (such as `10.2.0.1`), preventing CDN geo-mismatch between DNS resolution and tunnel egress.
+    let mut dns_aliases: Vec<(u32, u32, std::net::Ipv4Addr, std::net::Ipv4Addr)> = upstreams
+        .iter()
+        .filter(|u| {
+            u.enabled
+                && upstream_statuses
+                    .get(&u.slug)
+                    .is_some_and(|s| s.running)
+        })
+        .filter_map(|u| {
+            let alias = upstream_dns_alias_v4(u.table_id)?;
+            let target_v4 = u
+                .dns_servers
+                .iter()
+                .find_map(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())?;
+            Some((u.table_id, u.fwmark, alias, target_v4))
+        })
+        .collect();
+    dns_aliases.sort_by_key(|(tid, _, _, _)| *tid);
+    dns_aliases.dedup_by_key(|(tid, _, _, _)| *tid);
+
+    if !dns_aliases.is_empty() {
+        script.push_str("    chain dns_output_mark {\n");
+        script.push_str("        type route hook output priority mangle; policy accept;\n");
+        for &(_, fwmark, alias, _) in &dns_aliases {
+            script.push_str(&format!(
+                "        ip daddr {} udp dport 53 meta mark set 0x{:x}\n",
+                alias, fwmark
+            ));
+            script.push_str(&format!(
+                "        ip daddr {} tcp dport 53 meta mark set 0x{:x}\n",
+                alias, fwmark
+            ));
+        }
+        script.push_str("    }\n");
+
+        script.push_str("    chain dns_output_nat {\n");
+        script.push_str("        type nat hook output priority dstnat; policy accept;\n");
+        for &(_, _, alias, target_v4) in &dns_aliases {
+            script.push_str(&format!(
+                "        ip daddr {} udp dport 53 dnat ip to {}:53\n",
+                alias, target_v4
+            ));
+            script.push_str(&format!(
+                "        ip daddr {} tcp dport 53 dnat ip to {}:53\n",
+                alias, target_v4
+            ));
+        }
+        script.push_str("    }\n");
+    }
     script.push_str("}\n");
 
     Ok(CompiledPbr {
@@ -817,6 +871,17 @@ pub fn compile_pbr_script(
         resolved_v6_count: all_v6_dests.len(),
         warnings,
     })
+}
+
+/// Deterministic local IPv4 DNS alias for an upstream table (`10.254.0.<table_id>`).
+pub fn upstream_dns_alias_v4(table_id: u32) -> Option<std::net::Ipv4Addr> {
+    if (crate::upstream::UPSTREAM_TABLE_MIN..=crate::upstream::UPSTREAM_TABLE_MAX)
+        .contains(&table_id)
+    {
+        Some(std::net::Ipv4Addr::new(10, 254, 0, table_id as u8))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1128,5 +1193,70 @@ mod tests {
         assert!(s.contains("iifname \"enp1s0\" oifname \"enp1s0\" masquerade"));
         assert!(s.contains("iifname \"enp1s0\" fib daddr type != local udp dport 53 redirect to :53"));
         assert!(s.contains("iifname \"enp1s0\" fib daddr type != local tcp dport 53 redirect to :53"));
+    }
+
+    #[test]
+    fn compile_pbr_emits_upstream_dns_alias_chains_for_active_tunnel_dns() {
+        let mut up_au = mk_upstream("up-au", 201, true, true);
+        up_au.dns_servers = vec!["10.2.0.1".into(), "2a07:b944::2:1".into()];
+        let mut up_uk = mk_upstream("up-uk", 202, true, true);
+        up_uk.dns_servers = vec!["10.2.0.1".into()];
+        let mut up_stopped = mk_upstream("up-stopped", 203, true, true);
+        up_stopped.dns_servers = vec!["10.2.0.1".into()];
+        let up_no_dns = mk_upstream("up-nodns", 204, true, true);
+
+        let mut statuses = HashMap::new();
+        for slug in ["up-au", "up-uk", "up-nodns"] {
+            statuses.insert(
+                slug.into(),
+                UpstreamRuntimeStatus {
+                    running: true,
+                    online: true,
+                    latest_handshake: 1000,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                },
+            );
+        }
+        statuses.insert(
+            "up-stopped".into(),
+            UpstreamRuntimeStatus {
+                running: false,
+                online: false,
+                latest_handshake: 0,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            },
+        );
+
+        let resolver = MockDnsResolver::new();
+        let mut cache = DnsGraceCache::new();
+        let compiled = compile_pbr_script(
+            "wg0",
+            &LanPbrConfig::default(),
+            &[up_uk, up_au, up_stopped, up_no_dns],
+            &statuses,
+            &[],
+            &resolver,
+            &mut cache,
+            1000,
+        )
+        .unwrap();
+
+        let s = &compiled.script;
+        assert!(s.contains("chain dns_output_mark"));
+        assert!(s.contains("type route hook output priority mangle; policy accept;"));
+        assert!(s.contains("ip daddr 10.254.0.201 udp dport 53 meta mark set 0x201"));
+        assert!(s.contains("ip daddr 10.254.0.201 tcp dport 53 meta mark set 0x201"));
+        assert!(s.contains("ip daddr 10.254.0.202 udp dport 53 meta mark set 0x202"));
+        assert!(s.contains("ip daddr 10.254.0.202 tcp dport 53 meta mark set 0x202"));
+        assert!(s.contains("chain dns_output_nat"));
+        assert!(s.contains("ip daddr 10.254.0.201 udp dport 53 dnat ip to 10.2.0.1:53"));
+        assert!(s.contains("ip daddr 10.254.0.202 tcp dport 53 dnat ip to 10.2.0.1:53"));
+        assert!(!s.contains("10.254.0.203"));
+        assert!(!s.contains("10.254.0.204"));
+        assert_eq!(upstream_dns_alias_v4(201), Some(Ipv4Addr::new(10, 254, 0, 201)));
+        assert_eq!(upstream_dns_alias_v4(199), None);
+        assert_eq!(upstream_dns_alias_v4(251), None);
     }
 }
